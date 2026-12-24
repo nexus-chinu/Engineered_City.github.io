@@ -1,11 +1,13 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import dynamic from "next/dynamic";
 import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  Crosshair,
+  Database,
   Eye,
   EyeOff,
   History,
@@ -29,7 +31,7 @@ const CityViewport3D = dynamic(
   {
     ssr: false,
     loading: () => (
-      <div className="w-full h-full flex items-center justify-center bg-surface-inset text-xs font-mono text-ink-muted">
+      <div className="w-full h-full min-h-[420px] flex items-center justify-center bg-surface-inset text-xs font-mono text-ink-muted">
         Initializing 3D Digital City Viewport...
       </div>
     ),
@@ -50,8 +52,15 @@ const LAYER_LABELS: Array<{ key: keyof LayerVisibility; label: string }> = [
   { key: "grid", label: "Metric Drafting Grid" },
 ];
 
+type TreeCategory = "all" | "buildings" | "roads" | "parks" | "infra" | "warnings";
+
 export function StudioWorkspace() {
+  const hydrate = useCityStore((s) => s.hydrate);
   const hydrated = useCityStore((s) => s.hydrated);
+  const storageBackend = useCityStore((s) => s.storageBackend);
+  const storageError = useCityStore((s) => s.storageError);
+  const saveStatus = useCityStore((s) => s.saveStatus);
+  const lastSavedAt = useCityStore((s) => s.lastSavedAt);
   const project = useCityStore((s) =>
     s.projects.find((p) => p.id === s.activeProjectId) ?? s.projects[0] ?? null
   );
@@ -68,9 +77,15 @@ export function StudioWorkspace() {
   const runSimulationNow = useCityStore((s) => s.runSimulationNow);
   const saveVersionSnapshot = useCityStore((s) => s.saveVersionSnapshot);
   const restoreVersion = useCityStore((s) => s.restoreVersion);
+  const persistNow = useCityStore((s) => s.persistNow);
+
+  useEffect(() => {
+    hydrate();
+  }, [hydrate]);
 
   const [leftTab, setLeftTab] = useState<"tree" | "layers">("tree");
-  const [bottomTab, setBottomTab] = useState<"history" | "warnings" | "simulation" | "jobs">("warnings");
+  const [treeCategory, setTreeCategory] = useState<TreeCategory>("all");
+  const [bottomTab, setBottomTab] = useState<"history" | "warnings" | "simulation" | "jobs">("simulation");
   const [treeFilter, setTreeFilter] = useState("");
   const [preset, setPreset] = useState<{ name: CameraPreset; seq: number }>({ name: "overview", seq: 0 });
   const [sunAngle, setSunAngle] = useState(52);
@@ -94,15 +109,33 @@ export function StudioWorkspace() {
     [project]
   );
 
+  // NO 140-item truncation — displays ALL 245+ entities cleanly with category chips
   const filteredTree = useMemo(() => {
     if (!project) return [];
     const q = treeFilter.trim().toLowerCase();
-    return project.entities
-      .filter((e) =>
-        q ? e.name.toLowerCase().includes(q) || e.type.toLowerCase().includes(q) || e.id.toLowerCase().includes(q) : true
-      )
-      .slice(0, 140);
-  }, [project, treeFilter]);
+    return project.entities.filter((e) => {
+      if (treeCategory === "buildings") {
+        if (!["Building", "HealthcareFacility", "EducationFacility", "EmergencyFacility", "PublicFacility"].includes(e.type)) {
+          return false;
+        }
+      } else if (treeCategory === "roads") {
+        if (!["Road", "Footpath", "Bridge", "Intersection", "TransitRoute", "TransitStop"].includes(e.type)) {
+          return false;
+        }
+      } else if (treeCategory === "parks") {
+        if (!["GreenSpace", "WaterBody"].includes(e.type)) return false;
+      } else if (treeCategory === "infra") {
+        if (!["WasteFacility", "WasteCollectionRoute", "EnergyFacility", "WaterNetwork", "SewerNetwork", "DrainageNetwork"].includes(e.type)) {
+          return false;
+        }
+      } else if (treeCategory === "warnings") {
+        if (e.validationState.status !== "warning" && e.validationState.status !== "error") return false;
+      }
+
+      if (!q) return true;
+      return e.name.toLowerCase().includes(q) || e.type.toLowerCase().includes(q) || e.id.toLowerCase().includes(q);
+    });
+  }, [project, treeFilter, treeCategory]);
 
   const measureResult = useMemo(() => {
     if (measurePoints.length !== 2) return null;
@@ -113,10 +146,20 @@ export function StudioWorkspace() {
     return { horiz, dz, slope };
   }, [measurePoints]);
 
+  const triggerRerunSimulation = () => {
+    const res = runSimulationNow();
+    setBottomTab("simulation");
+    if (res) {
+      setStatusNotice(
+        `Simulation re-run @ ${new Date(res.ranAt).toLocaleTimeString()} · Est. pop. ${res.populationEstimate.toLocaleString()}`
+      );
+    }
+  };
+
   if (!hydrated) {
     return (
       <div className="flex-1 flex items-center justify-center text-xs font-mono text-ink-muted">
-        Loading Digital City Model...
+        Loading Digital City Model from browser storage...
       </div>
     );
   }
@@ -136,6 +179,13 @@ export function StudioWorkspace() {
 
   return (
     <div className="flex-1 min-h-0 flex flex-col h-[calc(100vh-3rem)] overflow-hidden">
+      {storageError && (
+        <div className="bg-amber-500/15 border-b border-amber-500/40 px-3 py-1.5 text-[11px] font-mono text-amber-200 flex items-center justify-between gap-2">
+          <span>⚠ Storage notice: {storageError}</span>
+          <button type="button" onClick={persistNow} className="underline">Retry Save</button>
+        </div>
+      )}
+
       {/* Main 3-column Studio Row */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* LEFT PANEL: Hierarchy & Layers */}
@@ -148,7 +198,7 @@ export function StudioWorkspace() {
                 leftTab === "tree" ? "text-accent-sky border-b-2 border-accent-sky" : "text-ink-muted"
               }`}
             >
-              Object Tree ({project.entities.length})
+              Entities ({project.entities.length})
             </button>
             <button
               type="button"
@@ -168,9 +218,25 @@ export function StudioWorkspace() {
                 <input
                   value={treeFilter}
                   onChange={(e) => setTreeFilter(e.target.value)}
-                  placeholder="Filter by name, type, ID..."
+                  placeholder="Filter name, type, ID..."
                   className="input-field text-xs !py-1"
                 />
+                <div className="flex flex-wrap gap-1">
+                  {(["all", "buildings", "roads", "parks", "infra", "warnings"] as TreeCategory[]).map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setTreeCategory(cat)}
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-mono capitalize border ${
+                        treeCategory === cat
+                          ? "bg-accent-sky/20 border-accent-sky/50 text-accent-sky"
+                          : "bg-surface-inset border-border-subtle text-ink-muted hover:text-ink-secondary"
+                      }`}
+                    >
+                      {cat}
+                    </button>
+                  ))}
+                </div>
                 <div className="flex gap-1.5">
                   <button
                     type="button"
@@ -186,6 +252,9 @@ export function StudioWorkspace() {
                   >
                     <Plus className="w-3 h-3" /> Park
                   </button>
+                </div>
+                <div className="text-[10px] font-mono text-ink-muted">
+                  Showing {filteredTree.length} of {project.entities.length} entities
                 </div>
               </div>
               <div className="flex-1 overflow-y-auto p-1.5 space-y-0.5">
@@ -251,7 +320,7 @@ export function StudioWorkspace() {
         </aside>
 
         {/* CENTER: Interactive 3D Viewport */}
-        <section className="flex-1 min-w-0 relative bg-[#0c131c]">
+        <section className="flex-1 min-w-0 h-full min-h-[420px] relative bg-[#162230]">
           <CityViewportErrorBoundary>
             <CityViewport3D
               entities={project.entities}
@@ -281,10 +350,19 @@ export function StudioWorkspace() {
                     : "text-ink-secondary hover:bg-surface-elevated"
                 }`}
               >
-                {name}
+                {name === "overview" ? "Fit City" : name}
               </button>
             ))}
-            <span className="h-4 w-px bg-border-subtle mx-1" />
+            <button
+              type="button"
+              disabled={!selectedEntity}
+              onClick={() => setPreset((prev) => ({ name: "focus", seq: prev.seq + 1 }))}
+              className="px-2 py-0.5 rounded text-[11px] inline-flex items-center gap-1 font-mono text-ink-secondary hover:bg-surface-elevated disabled:opacity-40"
+              title="Focus camera on selected object"
+            >
+              <Crosshair className="w-3 h-3" /> Focus
+            </button>
+            <span className="h-4 w-px bg-border-subtle mx-0.5" />
             <button
               type="button"
               onClick={() => {
@@ -297,9 +375,16 @@ export function StudioWorkspace() {
             >
               <Ruler className="w-3 h-3" /> Measure
             </button>
+            <button
+              type="button"
+              onClick={triggerRerunSimulation}
+              className="px-2 py-0.5 rounded text-[11px] inline-flex items-center gap-1 font-mono bg-accent-sky/15 text-accent-sky border border-accent-sky/35 hover:bg-accent-sky/25"
+            >
+              <Activity className="w-3 h-3" /> Re-Run Sim
+            </button>
           </div>
 
-          {/* Sun Angle + CRS Badge (Top-Right) */}
+          {/* Sun Angle (Top-Right) */}
           <div className="absolute top-3 right-3 bg-surface-panel/90 border border-border-subtle rounded px-2.5 py-1.5 flex items-center gap-2 text-[11px]">
             <Sun className="w-3.5 h-3.5 text-accent-amber" />
             <input
@@ -323,13 +408,15 @@ export function StudioWorkspace() {
                   : `Click ${2 - measurePoints.length} point(s) on terrain to measure`}
               </div>
             )}
-            <div className="bg-surface-panel/85 border border-border-subtle rounded px-2.5 py-1 text-[10px] font-mono text-ink-muted">
-              EPSG:4326 Origin ({project.spec.geography.latitude?.toFixed(4) ?? "0.0000"},{" "}
-              {project.spec.geography.longitude?.toFixed(4) ?? "0.0000"}) · North ↑ (-Z) · Click object to inspect
+            <div className="bg-surface-panel/85 border border-border-subtle rounded px-2.5 py-1 text-[10px] font-mono text-ink-muted flex items-center gap-2">
+              <Database className="w-3 h-3 text-accent-emerald" />
+              <span>
+                {storageBackend.toUpperCase()} ({saveStatus}) · EPSG:4326 ({project.spec.geography.latitude?.toFixed(4) ?? "0.0000"},{" "}
+                {project.spec.geography.longitude?.toFixed(4) ?? "0.0000"}) · Drag=Orbit · Right-drag=Pan · Scroll=Zoom
+              </span>
             </div>
           </div>
 
-          {/* Notice toast */}
           {statusNotice && (
             <div className="absolute bottom-3 right-3 bg-surface-panel/95 border border-accent-sky/40 rounded px-3 py-1.5 text-xs text-ink-primary flex items-center gap-2">
               <span>{statusNotice}</span>
@@ -362,7 +449,7 @@ export function StudioWorkspace() {
 
           {!selectedEntity ? (
             <div className="p-4 space-y-3 text-xs text-ink-secondary">
-              <p>Select any building, park, road, transit stop, or infrastructure object in the 3D viewport or Object Tree.</p>
+              <p>Select any building, park, road, transit stop, or infrastructure object in the 3D viewport or Entities tree.</p>
               <div className="panel-card p-3 space-y-2">
                 <div className="label-caps">Active City Metrics</div>
                 <div className="grid grid-cols-2 gap-2 font-mono text-[11px]">
@@ -390,10 +477,7 @@ export function StudioWorkspace() {
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  runSimulationNow();
-                  setStatusNotice("Updated 7-domain simulation metrics.");
-                }}
+                onClick={triggerRerunSimulation}
                 className="btn-primary w-full justify-center"
               >
                 <Activity className="w-3.5 h-3.5" /> Re-Run Simulation
@@ -418,7 +502,6 @@ export function StudioWorkspace() {
                 </div>
               </div>
 
-              {/* Editable Domain Properties */}
               {(selectedEntity.type === "Building" ||
                 selectedEntity.type === "HealthcareFacility" ||
                 selectedEntity.type === "EducationFacility" ||
@@ -450,9 +533,7 @@ export function StudioWorkspace() {
                     <span className="text-ink-muted text-[11px]">Land Use</span>
                     <select
                       value={String(selectedEntity.properties.landUse ?? "mixed_use")}
-                      onChange={(e) =>
-                        updateEntityProperties(selectedEntity.id, { landUse: e.target.value })
-                      }
+                      onChange={(e) => updateEntityProperties(selectedEntity.id, { landUse: e.target.value })}
                       className="input-field"
                     >
                       <option value="residential">Residential</option>
@@ -467,9 +548,7 @@ export function StudioWorkspace() {
                     <span className="text-ink-muted text-[11px]">Roof Strategy</span>
                     <select
                       value={String(selectedEntity.properties.roofType ?? "flat_solar")}
-                      onChange={(e) =>
-                        updateEntityProperties(selectedEntity.id, { roofType: e.target.value })
-                      }
+                      onChange={(e) => updateEntityProperties(selectedEntity.id, { roofType: e.target.value })}
                       className="input-field"
                     >
                       <option value="flat_solar">Solar PV Array</option>
@@ -484,9 +563,7 @@ export function StudioWorkspace() {
                     <input
                       type="color"
                       value={String(selectedEntity.properties.colorHex ?? "#c9b8a3")}
-                      onChange={(e) =>
-                        updateEntityProperties(selectedEntity.id, { colorHex: e.target.value })
-                      }
+                      onChange={(e) => updateEntityProperties(selectedEntity.id, { colorHex: e.target.value })}
                       className="w-full h-7 bg-surface-inset border border-border-subtle rounded cursor-pointer"
                     />
                   </label>
@@ -494,9 +571,7 @@ export function StudioWorkspace() {
                     <input
                       type="checkbox"
                       checked={Boolean(selectedEntity.properties.shadingDevices)}
-                      onChange={(e) =>
-                        updateEntityProperties(selectedEntity.id, { shadingDevices: e.target.checked })
-                      }
+                      onChange={(e) => updateEntityProperties(selectedEntity.id, { shadingDevices: e.target.checked })}
                     />
                     Horizontal brise-soleil shading
                   </label>
@@ -513,7 +588,6 @@ export function StudioWorkspace() {
                 </div>
               )}
 
-              {/* Controlled AI Edit */}
               <div className="space-y-1.5 border-t border-border-subtle pt-3">
                 <div className="label-caps flex items-center gap-1">
                   <Sparkles className="w-3 h-3 text-accent-sky" /> Controlled Edit Command
@@ -537,12 +611,9 @@ export function StudioWorkspace() {
                 >
                   Apply to Selected Only
                 </button>
-                {aiFeedback && (
-                  <p className="text-[10px] text-accent-sky leading-snug">{aiFeedback}</p>
-                )}
+                {aiFeedback && <p className="text-[10px] text-accent-sky leading-snug">{aiFeedback}</p>}
               </div>
 
-              {/* Scoped Actions */}
               <div className="flex gap-1.5 border-t border-border-subtle pt-3">
                 <button
                   type="button"
@@ -565,7 +636,6 @@ export function StudioWorkspace() {
                 </button>
               </div>
 
-              {/* Provenance Ledger */}
               <div className="border-t border-border-subtle pt-3 space-y-1 text-[11px]">
                 <div className="label-caps">Provenance & Validation</div>
                 <div className="bg-surface-inset border border-border-subtle rounded p-2 space-y-1 font-mono text-[10px]">
@@ -579,7 +649,16 @@ export function StudioWorkspace() {
                   </div>
                   <div className="flex justify-between gap-2">
                     <span className="text-ink-muted">Quality</span>
-                    <ProvenanceBadge tone={selectedEntity.provenance.quality === "verified" ? "verified" : selectedEntity.provenance.quality === "incomplete" ? "incomplete" : "estimated"} label={selectedEntity.provenance.quality} />
+                    <ProvenanceBadge
+                      tone={
+                        selectedEntity.provenance.quality === "verified"
+                          ? "verified"
+                          : selectedEntity.provenance.quality === "incomplete"
+                            ? "incomplete"
+                            : "estimated"
+                      }
+                      label={selectedEntity.provenance.quality}
+                    />
                   </div>
                   <div className="flex justify-between gap-2">
                     <span className="text-ink-muted">Confidence</span>
@@ -605,6 +684,16 @@ export function StudioWorkspace() {
           <div className="flex items-center gap-1 text-xs">
             <button
               type="button"
+              onClick={() => setBottomTab("simulation")}
+              className={`px-2.5 py-1 rounded text-[11px] font-medium inline-flex items-center gap-1 ${
+                bottomTab === "simulation" ? "bg-surface-elevated text-ink-primary" : "text-ink-muted hover:text-ink-secondary"
+              }`}
+            >
+              <Activity className="w-3 h-3 text-accent-sky" />
+              4-Pillar Snapshot
+            </button>
+            <button
+              type="button"
               onClick={() => setBottomTab("warnings")}
               className={`px-2.5 py-1 rounded text-[11px] font-medium inline-flex items-center gap-1 ${
                 bottomTab === "warnings" ? "bg-surface-elevated text-ink-primary" : "text-ink-muted hover:text-ink-secondary"
@@ -625,16 +714,6 @@ export function StudioWorkspace() {
             </button>
             <button
               type="button"
-              onClick={() => setBottomTab("simulation")}
-              className={`px-2.5 py-1 rounded text-[11px] font-medium inline-flex items-center gap-1 ${
-                bottomTab === "simulation" ? "bg-surface-elevated text-ink-primary" : "text-ink-muted hover:text-ink-secondary"
-              }`}
-            >
-              <Activity className="w-3 h-3 text-accent-sky" />
-              4-Pillar Snapshot
-            </button>
-            <button
-              type="button"
               onClick={() => setBottomTab("jobs")}
               className={`px-2.5 py-1 rounded text-[11px] font-medium inline-flex items-center gap-1 ${
                 bottomTab === "jobs" ? "bg-surface-elevated text-ink-primary" : "text-ink-muted hover:text-ink-secondary"
@@ -645,6 +724,11 @@ export function StudioWorkspace() {
             </button>
           </div>
           <div className="flex items-center gap-1.5">
+            {lastSavedAt && (
+              <span className="hidden lg:inline font-mono text-[10px] text-ink-muted mr-1">
+                Saved {new Date(lastSavedAt).toLocaleTimeString()}
+              </span>
+            )}
             <input
               value={snapshotLabel}
               onChange={(e) => setSnapshotLabel(e.target.value)}
@@ -656,7 +740,7 @@ export function StudioWorkspace() {
               onClick={() => {
                 saveVersionSnapshot(snapshotLabel || `Snapshot v${project.versions.length + 1}`);
                 setSnapshotLabel("");
-                setStatusNotice("Committed immutable CityVersion snapshot.");
+                setStatusNotice("Committed immutable CityVersion snapshot to IndexedDB.");
               }}
               className="btn-secondary !py-0.5 !px-2 text-[11px]"
             >
@@ -666,8 +750,8 @@ export function StudioWorkspace() {
         </div>
 
         <div className="flex-1 overflow-y-auto px-3 py-2 text-xs">
-          {bottomTab === "warnings" && (
-            warnings.length === 0 ? (
+          {bottomTab === "warnings" &&
+            (warnings.length === 0 ? (
               <div className="text-accent-emerald font-mono text-[11px]">
                 All {project.entities.length} canonical entities passed current quality checks.
               </div>
@@ -681,19 +765,27 @@ export function StudioWorkspace() {
                     className="w-full text-left flex items-center justify-between px-2 py-1 rounded hover:bg-surface-elevated text-[11px]"
                   >
                     <span className="font-medium text-ink-primary">
-                      {w.name}: <span className="text-ink-secondary font-normal">{w.validationState.messages.join(" · ")}</span>
+                      {w.name}:{" "}
+                      <span className="text-ink-secondary font-normal">
+                        {w.validationState.messages.join(" · ")}
+                      </span>
                     </span>
-                    <ProvenanceBadge tone={w.validationState.status === "error" ? "critical" : "caution"} label={w.validationState.status} />
+                    <ProvenanceBadge
+                      tone={w.validationState.status === "error" ? "critical" : "caution"}
+                      label={w.validationState.status}
+                    />
                   </button>
                 ))}
               </div>
-            )
-          )}
+            ))}
 
           {bottomTab === "history" && (
             <div className="space-y-1">
               {[...project.versions].reverse().map((v) => (
-                <div key={v.id} className="flex items-center justify-between px-2 py-1 rounded bg-surface-inset border border-border-subtle text-[11px]">
+                <div
+                  key={v.id}
+                  className="flex items-center justify-between px-2 py-1 rounded bg-surface-inset border border-border-subtle text-[11px]"
+                >
                   <div>
                     <span className="font-mono text-accent-sky mr-2">v{v.versionNumber}</span>
                     <span className="font-medium">{v.label}</span>
@@ -715,21 +807,39 @@ export function StudioWorkspace() {
           )}
 
           {bottomTab === "simulation" && project.simulation && (
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
-              {[
-                ["Engineering Feasibility", project.simulation.pillars.engineeringFeasibility],
-                ["Environmental Sustainability", project.simulation.pillars.environmentalSustainability],
-                ["Human-Centred Experience", project.simulation.pillars.humanCentredExperience],
-                ["Architectural Quality", project.simulation.pillars.architecturalQuality],
-              ].map(([label, val]) => (
-                <div key={String(label)} className="bg-surface-inset border border-border-subtle rounded p-2.5">
-                  <div className="text-[10px] text-ink-muted uppercase tracking-wider">{label}</div>
-                  <div className="font-mono text-lg font-semibold text-ink-primary mt-0.5">
-                    {val}<span className="text-xs text-ink-muted">/100</span>
+            <div className="space-y-2 pt-0.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-ink-muted">
+                <span>
+                  Last run: {new Date(project.simulation.ranAt).toLocaleString()} · Pop est.{" "}
+                  {project.simulation.populationEstimate.toLocaleString()} · Waste{" "}
+                  {project.simulation.waste.generatedTpd} t/d (coll {project.simulation.waste.collectedTpd} / gap{" "}
+                  {project.simulation.waste.uncollectedGapTpd} / leachate{" "}
+                  {project.simulation.waste.estimatedLeachateM3PerDay} m³/d)
+                </span>
+                <button
+                  type="button"
+                  onClick={triggerRerunSimulation}
+                  className="text-accent-sky hover:underline inline-flex items-center gap-1"
+                >
+                  <RefreshCw className="w-3 h-3" /> Re-Run Now
+                </button>
+              </div>
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                {[
+                  ["Engineering Feasibility", project.simulation.pillars.engineeringFeasibility],
+                  ["Environmental Sustainability", project.simulation.pillars.environmentalSustainability],
+                  ["Human-Centred Experience", project.simulation.pillars.humanCentredExperience],
+                  ["Architectural Quality", project.simulation.pillars.architecturalQuality],
+                ].map(([label, val]) => (
+                  <div key={String(label)} className="bg-surface-inset border border-border-subtle rounded p-2">
+                    <div className="text-[10px] text-ink-muted uppercase tracking-wider">{label}</div>
+                    <div className="font-mono text-base font-semibold text-ink-primary mt-0.5">
+                      {val}
+                      <span className="text-xs text-ink-muted">/100</span>
+                    </div>
                   </div>
-                  <div className="text-[10px] text-accent-violet mt-0.5">Simulated indicator</div>
-                </div>
-              ))}
+                ))}
+              </div>
             </div>
           )}
 
@@ -737,7 +847,9 @@ export function StudioWorkspace() {
             <div className="grid grid-cols-1 md:grid-cols-3 gap-1.5">
               {project.jobs.map((j) => (
                 <div key={j.id} className="bg-surface-inset border border-border-subtle rounded px-2 py-1 text-[10px]">
-                  <div className="font-mono text-accent-emerald">{j.stage} · {j.progressPct}%</div>
+                  <div className="font-mono text-accent-emerald">
+                    {j.stage} · {j.progressPct}%
+                  </div>
                   <div className="text-ink-secondary truncate">{j.messages[0]}</div>
                 </div>
               ))}

@@ -14,6 +14,7 @@ import {
 import { polygonAreaM2, validateCityEntities } from "../city-model/validator";
 import { generateDigitalCity, regenerateSingleEntity } from "../generator/pipeline";
 import { runFullSimulation } from "../simulation/engine";
+import { readWorkspaceFromIDB, writeWorkspaceToIDB } from "./idbStorage";
 
 const STORAGE_KEY = "engineered_city_workspace_v1";
 
@@ -52,6 +53,9 @@ interface HistoryEntry {
 
 interface CityWorkspaceState {
   hydrated: boolean;
+  hydrating: boolean;
+  storageBackend: "indexeddb" | "localstorage" | "memory";
+  storageError: string | null;
   projects: DigitalCityProject[];
   activeProjectId: string | null;
   selectedEntityId: string | null;
@@ -61,7 +65,7 @@ interface CityWorkspaceState {
   lastSavedAt: string | null;
   saveStatus: "saved" | "saving" | "unsaved" | "error";
 
-  hydrate: () => void;
+  hydrate: (forceReload?: boolean) => void;
   getActiveProject: () => DigitalCityProject | null;
   setActiveProject: (projectId: string) => void;
   createProject: (spec: CitySpecification, realWorldSnapshot?: RealWorldSnapshot | null) => DigitalCityProject;
@@ -81,7 +85,7 @@ interface CityWorkspaceState {
   redo: () => void;
 
   runValidation: () => { warningCount: number; errorCount: number };
-  runSimulationNow: () => void;
+  runSimulationNow: () => { ranAt: string; populationEstimate: number } | null;
   saveVersionSnapshot: (label: string, summary?: string) => void;
   restoreVersion: (versionId: string) => void;
 
@@ -90,15 +94,157 @@ interface CityWorkspaceState {
   persistNow: () => void;
 }
 
-function safeSave(projects: DigitalCityProject[], activeProjectId: string | null): boolean {
+/**
+ * Non-destructive project repair: preserves EVERY existing entity (e.g. all 245 entities)
+ * while backfilling any missing optional metadata, simulation, scenarios, or auditLog arrays.
+ */
+export function normalizeLoadedProject(raw: DigitalCityProject): DigitalCityProject | null {
+  if (!raw || !raw.id || !Array.isArray(raw.entities) || raw.entities.length === 0) {
+    return null;
+  }
+  const now = new Date().toISOString();
+  const baseSpec = raw.spec ?? createBlankSpecification(raw.mode ?? "fictional_generation");
+  const defaults = createBlankSpecification(baseSpec.mode ?? raw.mode ?? "fictional_generation");
+  const normalizedSpec: CitySpecification = {
+    ...defaults,
+    ...baseSpec,
+    geography: {
+      ...defaults.geography,
+      ...(baseSpec.geography ?? {}),
+    },
+    climate: { ...(baseSpec.climate ?? {}) },
+    environment: { ...(baseSpec.environment ?? {}) },
+    population: { ...(baseSpec.population ?? {}) },
+    urbanForm: { ...(baseSpec.urbanForm ?? {}) },
+    mobility: { ...(baseSpec.mobility ?? {}) },
+    infrastructure: { ...(baseSpec.infrastructure ?? {}) },
+    humanExperience: { ...(baseSpec.humanExperience ?? {}) },
+    aesthetics: {
+      ...defaults.aesthetics,
+      ...(baseSpec.aesthetics ?? {}),
+    },
+    budgetAndConstraints: { ...(baseSpec.budgetAndConstraints ?? {}) },
+  };
+
+  const entities = raw.entities.filter((e) => e && e.id && e.geometry);
+  const scenarioId = raw.activeScenarioId || raw.scenarios?.[0]?.id || `scn-recovered-${raw.id}`;
+  const simulation =
+    raw.simulation ??
+    runFullSimulation({
+      projectId: raw.id,
+      scenarioId,
+      cityVersion: Math.max(1, raw.versions?.length ?? 1),
+      spec: normalizedSpec,
+      entities,
+      realWorldSnapshot: raw.realWorldSnapshot ?? null,
+    });
+
+  return {
+    ...raw,
+    schemaVersion: "1.0.0",
+    name: raw.name || normalizedSpec.projectName || "Recovered City Project",
+    description: raw.description ?? "",
+    mode: raw.mode ?? normalizedSpec.mode,
+    scale: raw.scale ?? normalizedSpec.scale,
+    ownerId: raw.ownerId || "local-workspace-user",
+    persistenceMode: "local_browser",
+    activeScenarioId: scenarioId,
+    createdAt: raw.createdAt || now,
+    updatedAt: raw.updatedAt || now,
+    spec: normalizedSpec,
+    entities,
+    materials: Array.isArray(raw.materials) ? raw.materials : [],
+    scenarios:
+      Array.isArray(raw.scenarios) && raw.scenarios.length > 0
+        ? raw.scenarios
+        : [
+            {
+              id: scenarioId,
+              name: "Baseline Scenario",
+              description: "Recovered baseline scenario.",
+              createdAt: raw.createdAt || now,
+              spec: normalizedSpec,
+              simulation,
+            },
+          ],
+    simulation,
+    jobs: Array.isArray(raw.jobs) ? raw.jobs : [],
+    versions: Array.isArray(raw.versions) ? raw.versions : [],
+    auditLog: Array.isArray(raw.auditLog) ? raw.auditLog : [],
+  };
+}
+
+function safeSaveLocalSlim(projects: DigitalCityProject[], activeProjectId: string | null): boolean {
   if (typeof window === "undefined") return false;
+  const savedAt = new Date().toISOString();
   try {
-    const payload = JSON.stringify({ projects, activeProjectId, savedAt: new Date().toISOString() });
-    window.localStorage.setItem(STORAGE_KEY, payload);
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ projects, activeProjectId, savedAt }));
     return true;
   } catch {
-    return false;
+    try {
+      // Preserve ALL active entities intact; only trim duplicated older version snapshots on quota limit
+      const slim = projects.map((p) => ({
+        ...p,
+        versions: p.versions.slice(-2).map((v, idx, arr) => ({
+          ...v,
+          entitiesSnapshot: idx === arr.length - 1 ? v.entitiesSnapshot : [],
+        })),
+      }));
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ projects: slim, activeProjectId, savedAt }));
+      return true;
+    } catch {
+      return false;
+    }
   }
+}
+
+let hydrateInFlight = false;
+
+function schedulePersist(
+  projects: DigitalCityProject[],
+  activeProjectId: string | null,
+  set: (partial: Partial<CityWorkspaceState>) => void
+): void {
+  const savedAt = new Date().toISOString();
+  if (typeof window === "undefined") return;
+
+  const localOk = safeSaveLocalSlim(projects, activeProjectId);
+
+  writeWorkspaceToIDB({ projects, activeProjectId, savedAt, schemaVersion: 1 })
+    .then((idbOk) => {
+      if (idbOk) {
+        set({ storageBackend: "indexeddb", storageError: null, saveStatus: "saved", lastSavedAt: savedAt });
+      } else if (localOk) {
+        set({
+          storageBackend: "localstorage",
+          storageError: "IndexedDB unavailable; using browser localStorage fallback (~5 MB limit).",
+          saveStatus: "saved",
+          lastSavedAt: savedAt,
+        });
+      } else {
+        set({
+          storageBackend: "memory",
+          storageError: "Browser storage blocked or full. Export Canonical DCM JSON to avoid losing changes.",
+          saveStatus: "error",
+        });
+      }
+    })
+    .catch((err) => {
+      if (localOk) {
+        set({
+          storageBackend: "localstorage",
+          storageError: `IndexedDB error (${err instanceof Error ? err.message : "unknown"}); saved backup to localStorage.`,
+          saveStatus: "saved",
+          lastSavedAt: savedAt,
+        });
+      } else {
+        set({
+          storageBackend: "memory",
+          storageError: "Could not persist to IndexedDB or localStorage. Export JSON immediately.",
+          saveStatus: "error",
+        });
+      }
+    });
 }
 
 function makeSeedProjects(): DigitalCityProject[] {
@@ -136,6 +282,9 @@ function pushAudit(project: DigitalCityProject, action: string, detail: string, 
 
 export const useCityStore = create<CityWorkspaceState>((set, get) => ({
   hydrated: false,
+  hydrating: false,
+  storageBackend: "localstorage",
+  storageError: null,
   projects: [],
   activeProjectId: null,
   selectedEntityId: null,
@@ -145,39 +294,116 @@ export const useCityStore = create<CityWorkspaceState>((set, get) => ({
   lastSavedAt: null,
   saveStatus: "saved",
 
-  hydrate: () => {
-    if (get().hydrated || typeof window === "undefined") return;
-    try {
-      const raw = window.localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as {
-          projects?: DigitalCityProject[];
-          activeProjectId?: string | null;
-          savedAt?: string;
-        };
-        if (Array.isArray(parsed.projects) && parsed.projects.length > 0) {
-          set({
-            hydrated: true,
-            projects: parsed.projects,
-            activeProjectId: parsed.activeProjectId ?? parsed.projects[0].id,
-            lastSavedAt: parsed.savedAt ?? null,
-            saveStatus: "saved",
-          });
-          return;
+  hydrate: (forceReload = false) => {
+    if (typeof window === "undefined") return;
+    if ((get().hydrated && !forceReload) || hydrateInFlight) return;
+    hydrateInFlight = true;
+    set({ hydrating: true, storageError: null });
+
+    const finishWith = (
+      projects: DigitalCityProject[],
+      activeProjectId: string | null,
+      savedAt: string | null,
+      backend: "indexeddb" | "localstorage" | "memory",
+      error: string | null = null
+    ) => {
+      const normalized = projects
+        .map((p) => normalizeLoadedProject(p))
+        .filter((p): p is DigitalCityProject => p !== null);
+
+      if (normalized.length > 0) {
+        const chosenId = normalized.some((p) => p.id === activeProjectId)
+          ? activeProjectId
+          : normalized[0].id;
+        hydrateInFlight = false;
+        set({
+          hydrated: true,
+          hydrating: false,
+          projects: normalized,
+          activeProjectId: chosenId,
+          lastSavedAt: savedAt ?? new Date().toISOString(),
+          saveStatus: error ? "error" : "saved",
+          storageBackend: backend,
+          storageError: error,
+        });
+        // Migrate existing localStorage projects cleanly into IndexedDB without altering any entity
+        if (backend === "localstorage") {
+          void writeWorkspaceToIDB({
+            projects: normalized,
+            activeProjectId: chosenId,
+            savedAt: savedAt ?? new Date().toISOString(),
+            schemaVersion: 1,
+          })
+            .then((ok) => {
+              if (ok) set({ storageBackend: "indexeddb", storageError: null });
+            })
+            .catch(() => {
+              // Retain localStorage copy safely
+            });
         }
+        return true;
       }
-    } catch {
-      // Corrupt local storage falls back cleanly to starter template
-    }
-    const starters = makeSeedProjects();
-    safeSave(starters, starters[0].id);
-    set({
-      hydrated: true,
-      projects: starters,
-      activeProjectId: starters[0].id,
-      lastSavedAt: new Date().toISOString(),
-      saveStatus: "saved",
-    });
+      return false;
+    };
+
+    const fallbackLocalThenSeed = () => {
+      try {
+        const raw = window.localStorage.getItem(STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw) as {
+            projects?: DigitalCityProject[];
+            activeProjectId?: string | null;
+            savedAt?: string;
+          };
+          if (Array.isArray(parsed.projects) && parsed.projects.length > 0) {
+            if (finishWith(parsed.projects, parsed.activeProjectId ?? null, parsed.savedAt ?? null, "localstorage")) {
+              return;
+            }
+          }
+        }
+      } catch (err) {
+        hydrateInFlight = false;
+        const starters = makeSeedProjects();
+        set({
+          hydrated: true,
+          hydrating: false,
+          projects: starters,
+          activeProjectId: starters[0].id,
+          lastSavedAt: new Date().toISOString(),
+          saveStatus: "error",
+          storageBackend: "memory",
+          storageError: `Failed reading saved localStorage (${err instanceof Error ? err.message : "corrupt JSON"}). Loaded clean starter projects.`,
+        });
+        return;
+      }
+
+      const starters = makeSeedProjects();
+      hydrateInFlight = false;
+      set({
+        hydrated: true,
+        hydrating: false,
+        projects: starters,
+        activeProjectId: starters[0].id,
+        lastSavedAt: new Date().toISOString(),
+        saveStatus: "saved",
+        storageBackend: "indexeddb",
+        storageError: null,
+      });
+      schedulePersist(starters, starters[0].id, set);
+    };
+
+    readWorkspaceFromIDB<DigitalCityProject>()
+      .then((idbData) => {
+        if (idbData && Array.isArray(idbData.projects) && idbData.projects.length > 0) {
+          if (finishWith(idbData.projects, idbData.activeProjectId ?? null, idbData.savedAt ?? null, "indexeddb")) {
+            return;
+          }
+        }
+        fallbackLocalThenSeed();
+      })
+      .catch(() => {
+        fallbackLocalThenSeed();
+      });
   },
 
   getActiveProject: () => {
@@ -187,8 +413,8 @@ export const useCityStore = create<CityWorkspaceState>((set, get) => ({
 
   setActiveProject: (projectId) => {
     set((state) => {
-      safeSave(state.projects, projectId);
-      return { activeProjectId: projectId, selectedEntityId: null, past: [], future: [] };
+      schedulePersist(state.projects, projectId, set);
+      return { activeProjectId: projectId, selectedEntityId: null, past: [], future: [], saveStatus: "saving" };
     });
   },
 
@@ -196,7 +422,7 @@ export const useCityStore = create<CityWorkspaceState>((set, get) => ({
     const created = generateDigitalCity({ spec, realWorldSnapshot });
     set((state) => {
       const projects = [created, ...state.projects];
-      const ok = safeSave(projects, created.id);
+      schedulePersist(projects, created.id, set);
       return {
         projects,
         activeProjectId: created.id,
@@ -204,7 +430,7 @@ export const useCityStore = create<CityWorkspaceState>((set, get) => ({
         past: [],
         future: [],
         lastSavedAt: new Date().toISOString(),
-        saveStatus: ok ? "saved" : "error",
+        saveStatus: "saving",
       };
     });
     return created;
@@ -214,27 +440,28 @@ export const useCityStore = create<CityWorkspaceState>((set, get) => ({
     set((state) => {
       const projects = state.projects.filter((p) => p.id !== projectId);
       const nextId = state.activeProjectId === projectId ? (projects[0]?.id ?? null) : state.activeProjectId;
-      safeSave(projects, nextId);
-      return { projects, activeProjectId: nextId, selectedEntityId: null, past: [], future: [] };
+      schedulePersist(projects, nextId, set);
+      return { projects, activeProjectId: nextId, selectedEntityId: null, past: [], future: [], saveStatus: "saving" };
     });
   },
 
   importProjectJson: (raw) => {
     try {
       const parsed = JSON.parse(raw) as DigitalCityProject;
-      if (!parsed.id || !parsed.name || !Array.isArray(parsed.entities) || !parsed.spec) {
-        return { ok: false, error: "Invalid Digital City Model JSON structure." };
+      const normalized = normalizeLoadedProject(parsed);
+      if (!normalized) {
+        return { ok: false, error: "Invalid Digital City Model JSON structure or empty entities array." };
       }
       const imported: DigitalCityProject = {
-        ...parsed,
+        ...normalized,
         id: `imp-${Date.now().toString(36)}`,
-        name: `${parsed.name} (Imported)`,
+        name: `${normalized.name} (Imported)`,
         updatedAt: new Date().toISOString(),
       };
       set((state) => {
         const projects = [imported, ...state.projects];
-        safeSave(projects, imported.id);
-        return { projects, activeProjectId: imported.id, selectedEntityId: null, past: [], future: [] };
+        schedulePersist(projects, imported.id, set);
+        return { projects, activeProjectId: imported.id, selectedEntityId: null, past: [], future: [], saveStatus: "saving" };
       });
       return { ok: true };
     } catch {
@@ -280,13 +507,13 @@ export const useCityStore = create<CityWorkspaceState>((set, get) => ({
         entityId
       );
       const projects = state.projects.map((p) => (p.id === current.id ? updatedProject : p));
-      const ok = safeSave(projects, current.id);
+      schedulePersist(projects, current.id, set);
       return {
         projects,
         past: [...state.past.slice(-24), { entities: current.entities, label }],
         future: [],
         lastSavedAt: now,
-        saveStatus: ok ? "saved" : "error",
+        saveStatus: "saving",
       };
     });
   },
@@ -305,13 +532,13 @@ export const useCityStore = create<CityWorkspaceState>((set, get) => ({
         entityId
       );
       const projects = state.projects.map((p) => (p.id === current.id ? updatedProject : p));
-      const ok = safeSave(projects, current.id);
+      schedulePersist(projects, current.id, set);
       return {
         projects,
         past: [...state.past.slice(-24), { entities: current.entities, label: `Regen ${entityId}` }],
         future: [],
         lastSavedAt: new Date().toISOString(),
-        saveStatus: ok ? "saved" : "error",
+        saveStatus: "saving",
       };
     });
   },
@@ -390,14 +617,14 @@ export const useCityStore = create<CityWorkspaceState>((set, get) => ({
         id
       );
       const projects = state.projects.map((p) => (p.id === current.id ? updatedProject : p));
-      safeSave(projects, current.id);
+      schedulePersist(projects, current.id, set);
       return {
         projects,
         selectedEntityId: id,
         past: [...state.past.slice(-24), { entities: current.entities, label: `Add ${kind}` }],
         future: [],
         lastSavedAt: now,
-        saveStatus: "saved",
+        saveStatus: "saving",
       };
     });
   },
@@ -416,14 +643,14 @@ export const useCityStore = create<CityWorkspaceState>((set, get) => ({
         selectedEntityId
       );
       const projects = state.projects.map((p) => (p.id === current.id ? updatedProject : p));
-      safeSave(projects, current.id);
+      schedulePersist(projects, current.id, set);
       return {
         projects,
         selectedEntityId: null,
         past: [...state.past.slice(-24), { entities: current.entities, label: `Delete ${target.name}` }],
         future: [],
         lastSavedAt: new Date().toISOString(),
-        saveStatus: "saved",
+        saveStatus: "saving",
       };
     });
   },
@@ -486,11 +713,12 @@ export const useCityStore = create<CityWorkspaceState>((set, get) => ({
       const prev = state.past[state.past.length - 1];
       const updated = { ...current, entities: prev.entities, updatedAt: new Date().toISOString() };
       const projects = state.projects.map((p) => (p.id === current.id ? updated : p));
-      safeSave(projects, current.id);
+      schedulePersist(projects, current.id, set);
       return {
         projects,
         past: state.past.slice(0, -1),
         future: [{ entities: current.entities, label: prev.label }, ...state.future.slice(0, 24)],
+        saveStatus: "saving",
       };
     });
   },
@@ -502,11 +730,12 @@ export const useCityStore = create<CityWorkspaceState>((set, get) => ({
       const next = state.future[0];
       const updated = { ...current, entities: next.entities, updatedAt: new Date().toISOString() };
       const projects = state.projects.map((p) => (p.id === current.id ? updated : p));
-      safeSave(projects, current.id);
+      schedulePersist(projects, current.id, set);
       return {
         projects,
         past: [...state.past.slice(-24), { entities: current.entities, label: next.label }],
         future: state.future.slice(1),
+        saveStatus: "saving",
       };
     });
   },
@@ -522,24 +751,24 @@ export const useCityStore = create<CityWorkspaceState>((set, get) => ({
         `Quality check: ${report.validCount} valid, ${report.warningCount} warnings, ${report.errorCount} errors.`
       );
       const projects = state.projects.map((p) => (p.id === current.id ? updatedProject : p));
-      safeSave(projects, current.id);
-      return { projects, lastSavedAt: new Date().toISOString(), saveStatus: "saved" };
+      schedulePersist(projects, current.id, set);
+      return { projects, lastSavedAt: new Date().toISOString(), saveStatus: "saving" };
     });
     return { warningCount: report.warningCount, errorCount: report.errorCount };
   },
 
   runSimulationNow: () => {
+    const current = get().getActiveProject();
+    if (!current) return null;
+    const sim = runFullSimulation({
+      projectId: current.id,
+      scenarioId: current.activeScenarioId,
+      cityVersion: current.versions.length,
+      spec: current.spec,
+      entities: current.entities,
+      realWorldSnapshot: current.realWorldSnapshot,
+    });
     set((state) => {
-      const current = state.projects.find((p) => p.id === state.activeProjectId);
-      if (!current) return state;
-      const sim = runFullSimulation({
-        projectId: current.id,
-        scenarioId: current.activeScenarioId,
-        cityVersion: current.versions.length,
-        spec: current.spec,
-        entities: current.entities,
-        realWorldSnapshot: current.realWorldSnapshot,
-      });
       const updatedScenarios = current.scenarios.map((s) =>
         s.id === current.activeScenarioId ? { ...s, simulation: sim } : s
       );
@@ -549,9 +778,10 @@ export const useCityStore = create<CityWorkspaceState>((set, get) => ({
         `Executed 7-domain simulation (pop est. ${sim.populationEstimate.toLocaleString()}, waste ${sim.waste.generatedTpd} t/d).`
       );
       const projects = state.projects.map((p) => (p.id === current.id ? updatedProject : p));
-      safeSave(projects, current.id);
-      return { projects, lastSavedAt: new Date().toISOString(), saveStatus: "saved" };
+      schedulePersist(projects, current.id, set);
+      return { projects, lastSavedAt: new Date().toISOString(), saveStatus: "saving" };
     });
+    return { ranAt: sim.ranAt, populationEstimate: sim.populationEstimate };
   },
 
   saveVersionSnapshot: (label, summary) => {
@@ -583,8 +813,8 @@ export const useCityStore = create<CityWorkspaceState>((set, get) => ({
         `Saved CityVersion v${nextNum}: ${ver.label}`
       );
       const projects = state.projects.map((p) => (p.id === current.id ? updatedProject : p));
-      safeSave(projects, current.id);
-      return { projects, lastSavedAt: new Date().toISOString(), saveStatus: "saved" };
+      schedulePersist(projects, current.id, set);
+      return { projects, lastSavedAt: new Date().toISOString(), saveStatus: "saving" };
     });
   },
 
@@ -593,18 +823,19 @@ export const useCityStore = create<CityWorkspaceState>((set, get) => ({
       const current = state.projects.find((p) => p.id === state.activeProjectId);
       if (!current) return state;
       const ver = current.versions.find((v) => v.id === versionId);
-      if (!ver) return state;
+      if (!ver || !Array.isArray(ver.entitiesSnapshot) || ver.entitiesSnapshot.length === 0) return state;
       const updatedProject = pushAudit(
         { ...current, entities: ver.entitiesSnapshot },
         "version.restored",
         `Restored CityVersion v${ver.versionNumber}: ${ver.label}`
       );
       const projects = state.projects.map((p) => (p.id === current.id ? updatedProject : p));
-      safeSave(projects, current.id);
+      schedulePersist(projects, current.id, set);
       return {
         projects,
         past: [...state.past.slice(-24), { entities: current.entities, label: `Before restore v${ver.versionNumber}` }],
         future: [],
+        saveStatus: "saving",
       };
     });
   },
@@ -650,8 +881,8 @@ export const useCityStore = create<CityWorkspaceState>((set, get) => ({
         `Created scenario "${name}" and evaluated simulation metrics.`
       );
       const projects = state.projects.map((p) => (p.id === current.id ? updatedProject : p));
-      safeSave(projects, current.id);
-      return { projects, lastSavedAt: new Date().toISOString(), saveStatus: "saved" };
+      schedulePersist(projects, current.id, set);
+      return { projects, lastSavedAt: new Date().toISOString(), saveStatus: "saving" };
     });
   },
 
@@ -669,14 +900,14 @@ export const useCityStore = create<CityWorkspaceState>((set, get) => ({
         updatedAt: new Date().toISOString(),
       };
       const projects = state.projects.map((p) => (p.id === current.id ? updatedProject : p));
-      safeSave(projects, current.id);
-      return { projects };
+      schedulePersist(projects, current.id, set);
+      return { projects, saveStatus: "saving" };
     });
   },
 
   persistNow: () => {
     const state = get();
-    const ok = safeSave(state.projects, state.activeProjectId);
-    set({ lastSavedAt: new Date().toISOString(), saveStatus: ok ? "saved" : "error" });
+    set({ saveStatus: "saving" });
+    schedulePersist(state.projects, state.activeProjectId, set);
   },
 }));

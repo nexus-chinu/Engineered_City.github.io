@@ -46,6 +46,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const pastLen = useCityStore((s) => s.past.length);
   const futureLen = useCityStore((s) => s.future.length);
   const saveStatus = useCityStore((s) => s.saveStatus);
+  const storageBackend = useCityStore((s) => s.storageBackend);
   const persistNow = useCityStore((s) => s.persistNow);
 
   useEffect(() => {
@@ -179,12 +180,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <button
               type="button"
               onClick={persistNow}
-              title="Save snapshot to browser storage"
+              title={`Save workspace to ${storageBackend}`}
               className="btn-secondary !py-1 text-xs"
             >
               <Save className="w-3.5 h-3.5 text-accent-emerald" />
               <span className="hidden sm:inline font-mono text-[11px]">
-                {saveStatus === "saved" ? "Saved" : saveStatus === "error" ? "Err" : "Save"}
+                {saveStatus === "saved" ? "Saved" : saveStatus === "saving" ? "Saving" : saveStatus === "error" ? "Err" : "Save"}
               </span>
             </button>
             <button

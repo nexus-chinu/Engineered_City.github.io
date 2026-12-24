@@ -3,6 +3,14 @@ import { createBlankSpecification } from "../city-model/defaults";
 import { generateDigitalCity, regenerateSingleEntity } from "../generator/pipeline";
 import { buildCSV, buildDXF, buildGLTF, buildGeoJSON } from "../export/exporters";
 import { validateCityEntities } from "../city-model/validator";
+import {
+  computeCityBounds,
+  getEntityCenter,
+  sampleTerrainElevation,
+  sanitizeLineCoords,
+  sanitizePolygonCoords,
+} from "../studio/geometryHelpers";
+import { normalizeLoadedProject } from "../store/cityStore";
 
 describe("ENGINEERED CITY canonical model, generator, simulation, and export", () => {
   it("generates deterministic city with stable unique IDs and provenance", () => {
@@ -34,7 +42,7 @@ describe("ENGINEERED CITY canonical model, generator, simulation, and export", (
 
   it("separates waste generation, collection, processing, recovery, landfill, and capacity vs throughput", () => {
     const spec = createBlankSpecification("fictional_generation");
-    spec.infrastructure.mrfCapacityTpd = 2; // Constrain capacity tightly
+    spec.infrastructure.mrfCapacityTpd = 2;
     spec.infrastructure.wasteCollectionTargetPct = 80;
     const city = generateDigitalCity({ spec, projectId: "test-waste" });
     expect(city.simulation).not.toBeNull();
@@ -43,7 +51,6 @@ describe("ENGINEERED CITY canonical model, generator, simulation, and export", (
     expect(w.generatedTpd).toBeGreaterThan(0);
     expect(w.collectedTpd).toBeLessThan(w.generatedTpd);
     expect(w.uncollectedGapTpd).toBeCloseTo(w.generatedTpd - w.collectedTpd, 1);
-    // Actual throughput must never exceed facility design capacity
     expect(w.mrfSortedThroughputTpd).toBeLessThanOrEqual(w.mrfDesignCapacityTpd);
     expect(w.compostThroughputTpd).toBeLessThanOrEqual(w.compostDesignCapacityTpd);
     expect(w.biomethanationThroughputTpd).toBeLessThanOrEqual(w.biomethanationDesignCapacityTpd);
@@ -79,5 +86,50 @@ describe("ENGINEERED CITY canonical model, generator, simulation, and export", (
     const bad = { ...city.entities[0] };
     const res = validateCityEntities([...city.entities, bad]);
     expect(res.report.errorCount).toBeGreaterThan(0);
+  });
+
+  it("sanitizes invalid polygon/line coords, computes finite bounds, and grounds entities", () => {
+    const cleanPoly = sanitizePolygonCoords([
+      [0, 0],
+      [0, 0],
+      [Number.NaN, 10],
+      [20, 0],
+      [20, 20],
+      [0, 20],
+      [0, 0],
+    ]);
+    expect(cleanPoly.length).toBe(4);
+
+    const cleanLine = sanitizeLineCoords([
+      [0, 0, 0],
+      [0, 0, 0],
+      [10, Number.POSITIVE_INFINITY, 0],
+      [10, 0, 0],
+    ]);
+    expect(cleanLine.length).toBe(2);
+
+    const spec = createBlankSpecification("fictional_generation");
+    const city = generateDigitalCity({ spec, projectId: "test-bounds" });
+    const bounds = computeCityBounds(city.entities);
+    expect(Number.isFinite(bounds.radius)).toBe(true);
+    expect(bounds.sizeX).toBeGreaterThan(200);
+    expect(bounds.sizeZ).toBeGreaterThan(200);
+
+    const terrain = city.entities.find((e) => e.type === "GeographicBoundary");
+    expect(Number.isFinite(sampleTerrainElevation(terrain, 0, 0))).toBe(true);
+
+    const bld = city.entities.find((e) => e.type === "Building")!;
+    expect(getEntityCenter(bld)).not.toBeNull();
+  });
+
+  it("preserves all entities across legacy JSON normalization without dropping work", () => {
+    const spec = createBlankSpecification("fictional_generation");
+    const city = generateDigitalCity({ spec, projectId: "test-preserve" });
+    const count = city.entities.length;
+    const recovered = normalizeLoadedProject({ ...city, simulation: null, versions: [], auditLog: [] });
+    expect(recovered).not.toBeNull();
+    expect(recovered!.entities.length).toBe(count);
+    expect(recovered!.simulation).not.toBeNull();
+    expect(recovered!.simulation!.populationEstimate).toBeGreaterThan(0);
   });
 });

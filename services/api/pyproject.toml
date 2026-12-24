@@ -1,0 +1,9 @@
+[project]
+name = "engineered-city-api"
+version = "0.1.0"
+description = "Canonical Digital City Model, generation, and simulation backend for ENGINEERED CITY."
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

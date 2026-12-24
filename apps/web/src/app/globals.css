@@ -1,0 +1,124 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body {
+    background-color: #0b0f14;
+    color: #e6edf3;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  * {
+    border-color: #222c38;
+  }
+}
+
+.panel-card {
+  background-color: #111720;
+  border: 1px solid #222c38;
+  border-radius: 6px;
+}
+
+.input-field {
+  background-color: #0e141c;
+  border: 1px solid #2a3646;
+  border-radius: 4px;
+  color: #e6edf3;
+  font-size: 0.8125rem;
+  line-height: 1.25rem;
+  padding: 0.42rem 0.65rem;
+  width: 100%;
+  transition: border-color 0.15s ease;
+}
+
+.input-field:focus {
+  outline: none;
+  border-color: #38bdf8;
+}
+
+.btn-primary {
+  background-color: #38bdf8;
+  color: #07121b;
+  font-weight: 600;
+  font-size: 0.8125rem;
+  padding: 0.48rem 0.9rem;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  transition: background-color 0.15s ease;
+}
+
+.btn-primary:hover {
+  background-color: #7dd3fc;
+}
+
+.btn-primary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.btn-secondary {
+  background-color: #171f2a;
+  color: #e6edf3;
+  border: 1px solid #324052;
+  font-weight: 500;
+  font-size: 0.8125rem;
+  padding: 0.46rem 0.85rem;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.btn-secondary:hover {
+  background-color: #1e2938;
+  border-color: #46586e;
+}
+
+.btn-secondary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.label-caps {
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #8295aa;
+}
+
+/* Custom slim scrollbars for engineering workspace */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: #0b0f14;
+}
+::-webkit-scrollbar-thumb {
+  background: #273342;
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #3a4a5e;
+}
+
+@media print {
+  body {
+    background: #ffffff !important;
+    color: #111827 !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-surface {
+    background: #ffffff !important;
+    color: #111827 !important;
+    border-color: #d1d5db !important;
+  }
+}

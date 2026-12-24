@@ -1,0 +1,160 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/nexus-chinu/Engineered-City/schemas/city-model.schema.json",
+  "title": "EngineeredCityDigitalModel",
+  "description": "Canonical Digital City Model independent of renderer, storage engine, and CAD tools.",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "project",
+    "city",
+    "entities",
+    "materials",
+    "simulations",
+    "scenarios",
+    "jobs",
+    "versions"
+  ],
+  "properties": {
+    "schemaVersion": { "type": "string", "const": "1.0.0" },
+    "project": {
+      "type": "object",
+      "required": ["id", "name", "mode", "ownerId", "activeScenarioId", "createdAt", "updatedAt"],
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string", "minLength": 1 },
+        "description": { "type": "string" },
+        "mode": { "type": "string", "enum": ["real_world_redevelopment", "fictional_generation"] },
+        "scale": { "type": "string", "enum": ["neighbourhood", "district", "city", "metropolitan"] },
+        "ownerId": { "type": "string" },
+        "activeScenarioId": { "type": "string" },
+        "persistenceMode": { "type": "string", "enum": ["local_browser", "remote_api"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "city": { "$ref": "#/$defs/CityEntity" },
+    "entities": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/CityEntity" }
+    },
+    "materials": { "type": "array", "items": { "type": "object" } },
+    "simulations": { "type": "array", "items": { "type": "object" } },
+    "scenarios": { "type": "array", "items": { "type": "object" } },
+    "jobs": { "type": "array", "items": { "type": "object" } },
+    "versions": { "type": "array", "items": { "type": "object" } }
+  },
+  "$defs": {
+    "DataStatus": {
+      "type": "string",
+      "enum": ["Existing", "Proposed", "Synthetic", "Derived", "Imported"]
+    },
+    "EntityType": {
+      "type": "string",
+      "enum": [
+        "Project",
+        "City",
+        "GeographicBoundary",
+        "Region",
+        "District",
+        "Neighbourhood",
+        "Parcel",
+        "Building",
+        "Road",
+        "Intersection",
+        "Footpath",
+        "Bridge",
+        "TransitRoute",
+        "TransitStop",
+        "WaterBody",
+        "WaterNetwork",
+        "SewerNetwork",
+        "DrainageNetwork",
+        "WasteFacility",
+        "WasteCollectionRoute",
+        "EnergyFacility",
+        "GreenSpace",
+        "PublicFacility",
+        "HealthcareFacility",
+        "EducationFacility",
+        "EmergencyFacility",
+        "DesignReference",
+        "Material",
+        "Simulation",
+        "Scenario",
+        "GenerationJob",
+        "CityVersion"
+      ]
+    },
+    "Provenance": {
+      "type": "object",
+      "required": ["sourceName", "organization", "license", "quality", "crs"],
+      "properties": {
+        "sourceName": { "type": "string" },
+        "sourceUrl": { "type": "string" },
+        "organization": { "type": "string" },
+        "collectedAt": { "type": "string" },
+        "coverage": { "type": "string" },
+        "license": { "type": "string" },
+        "format": { "type": "string" },
+        "crs": { "type": "string" },
+        "quality": { "type": "string", "enum": ["verified", "estimated", "incomplete", "synthetic", "simulated"] },
+        "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+        "processingHistory": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "CityEntity": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "type",
+        "parentId",
+        "status",
+        "creationMethod",
+        "crs",
+        "geometry",
+        "provenance",
+        "inputParameters",
+        "generationVersion",
+        "properties",
+        "validationState",
+        "createdAt",
+        "updatedAt"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string" },
+        "type": { "$ref": "#/$defs/EntityType" },
+        "parentId": { "type": ["string", "null"] },
+        "status": { "$ref": "#/$defs/DataStatus" },
+        "creationMethod": { "type": "string", "enum": ["procedural", "manual", "imported", "ai_assisted", "simulated"] },
+        "crs": {
+          "type": "object",
+          "required": ["code", "originLat", "originLon", "unit"],
+          "properties": {
+            "code": { "type": "string" },
+            "originLat": { "type": "number" },
+            "originLon": { "type": "number" },
+            "unit": { "type": "string", "enum": ["meters", "degrees"] }
+          }
+        },
+        "geometry": { "type": "object" },
+        "provenance": { "$ref": "#/$defs/Provenance" },
+        "inputParameters": { "type": "object" },
+        "generationVersion": { "type": "integer", "minimum": 1 },
+        "properties": { "type": "object" },
+        "validationState": {
+          "type": "object",
+          "required": ["status", "messages"],
+          "properties": {
+            "status": { "type": "string", "enum": ["valid", "warning", "error", "unvalidated"] },
+            "messages": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      }
+    }
+  }
+}

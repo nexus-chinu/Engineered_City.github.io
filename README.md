@@ -8,8 +8,10 @@ ENGINEERED CITY builds a canonical, editable **Digital City Model (DCM)** balanc
 
 ## Live Status & Deployment
 
-- **GitHub Repository:** `https://github.com/nexus-chinu/Engineered-City`
-- **Vercel Deployment:** *Updated after Preview/Production verification*
+- **GitHub Repository:** `https://github.com/nexus-chinu/Engineered_City.github.io`
+- **Vercel Production URL:** `https://engineered-city.vercel.app`
+- **Deployment Project:** `engineered-city` (`team_h6NBVwlGexWx2jsGcoB0ZSfe` / `Nexus`)
+- **Latest Verified Deployment:** `dpl_9MBLjrniEXau3fwbGViV45J5GJPE` (`READY`, Node `22.x`, root `apps/web`)
 - **Current Runtime Mode:** **Local / Browser Persistence Mode** (Next.js frontend + stateless serverless API routes deployed to Vercel; optional FastAPI + PostGIS + Redis backend included in `services/api/` and `database/migrations/`).
 
 > **Important License Note:** No `LICENSE` file has been added yet pending explicit owner selection.
@@ -99,7 +101,7 @@ Copy `.env.example` to `.env.local` (frontend) or `.env` (backend). **Never put 
 
 ## Vercel Deployment & Rollback
 
-1. Vercel project links directly to `nexus-chinu/Engineered-City` with **Root Directory:** `apps/web`.
+1. Vercel project links directly to `nexus-chinu/Engineered_City.github.io` with **Root Directory:** `apps/web`.
 2. Next.js defaults (`next build`, `.next`) are used automatically.
 3. Preview deployments trigger on pull requests / branches; Production deploys on pushes to `main`.
 4. **Rollback:** Open Vercel Project → Deployments → select previous verified deployment → **Promote to Production**.
